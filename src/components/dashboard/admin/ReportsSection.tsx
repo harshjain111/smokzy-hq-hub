@@ -1,15 +1,24 @@
 import { useState } from "react";
-import { FileSpreadsheet, Download, Building2, Users, Package, FileText } from "lucide-react";
+import { FileSpreadsheet, Download, Building2, Users, Package } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { supabase } from "@/integrations/supabase/client";
-import { format, subDays, startOfMonth, endOfMonth, differenceInMinutes } from "date-fns";
+import { format, subDays, startOfMonth, endOfMonth, differenceInMinutes, eachDayOfInterval, parseISO } from "date-fns";
 import { toast } from "sonner";
 import { exportToXlsx } from "@/lib/exportXlsx";
-import { exportToPdf } from "@/lib/exportPdf";
+import writeXlsxFile from "write-excel-file/browser";
+
+type Cell = {
+  value: string | number | null;
+  fontWeight?: "bold";
+  backgroundColor?: string;
+  textColor?: string;
+  align?: "center" | "right" | "left";
+  type?: typeof String | typeof Number;
+};
 
 interface ReportType {
   id: string;
@@ -22,19 +31,19 @@ const reports: ReportType[] = [
   {
     id: "sales",
     title: "Sales Report",
-    description: "Daily, weekly, or monthly sales across all clubs",
+    description: "Day-wise sales breakdown by club or category",
     icon: <FileSpreadsheet className="h-5 w-5 text-primary" />,
   },
   {
     id: "club_comparison",
     title: "Club Comparison",
-    description: "Side-by-side performance comparison across venues",
+    description: "All clubs side-by-side, day-wise",
     icon: <Building2 className="h-5 w-5 text-primary" />,
   },
   {
     id: "attendance",
     title: "Attendance & Discipline",
-    description: "Staff attendance grouped by session (not calendar date)",
+    description: "Staff attendance grouped by session",
     icon: <Users className="h-5 w-5 text-primary" />,
   },
   {
@@ -45,18 +54,34 @@ const reports: ReportType[] = [
   },
 ];
 
+const HEADER_BG = "#7C3AED";
+const HEADER_COLOR = "#FFFFFF";
+const TOTAL_BG = "#F3F0FF";
+
+function headerCell(value: string): Cell {
+  return { value, fontWeight: "bold", backgroundColor: HEADER_BG, textColor: HEADER_COLOR };
+}
+
+function totalCell(value: string | number, isNumber = false): Cell {
+  return {
+    value,
+    fontWeight: "bold",
+    backgroundColor: TOTAL_BG,
+    ...(isNumber ? { type: Number } : {}),
+  };
+}
+
 export const ReportsSection = () => {
   const [selectedReport, setSelectedReport] = useState<string | null>(null);
-  const [dateRange, setDateRange] = useState<string>("7days");
-  const [startDate, setStartDate] = useState<string>(format(subDays(new Date(), 7), "yyyy-MM-dd"));
-  const [endDate, setEndDate] = useState<string>(format(new Date(), "yyyy-MM-dd"));
+  const [dateRange, setDateRange] = useState<string>("thisMonth");
+  const [startDate, setStartDate] = useState<string>(format(startOfMonth(new Date()), "yyyy-MM-dd"));
+  const [endDate, setEndDate] = useState<string>(format(endOfMonth(new Date()), "yyyy-MM-dd"));
   const [clubFilter, setClubFilter] = useState<string>("all");
   const [venues, setVenues] = useState<{ id: string; name: string }[]>([]);
   const [generating, setGenerating] = useState(false);
-  const [exportFormat, setExportFormat] = useState<"xlsx" | "pdf">("xlsx");
 
   const fetchVenues = async () => {
-    const { data } = await supabase.from("venues").select("id, name").eq("is_active", true).order("name");
+    const { data } = await supabase.from("venues").select("id, name").order("name");
     if (data) setVenues(data);
   };
 
@@ -79,66 +104,331 @@ export const ReportsSection = () => {
     }
   };
 
+  const generateSalesReport = async () => {
+    let query = supabase
+      .from("sales_reports")
+      .select(`*, venue:venues(name), category:venue_hookah_categories(category_name)`)
+      .gte("report_date", startDate)
+      .lte("report_date", endDate)
+      .order("report_date", { ascending: true });
+
+    if (clubFilter !== "all") {
+      query = query.eq("venue_id", clubFilter);
+    }
+
+    const { data: salesData } = await query;
+    if (!salesData || salesData.length === 0) {
+      toast.info("No sales data found for the selected filters");
+      return;
+    }
+
+    const dates = eachDayOfInterval({
+      start: parseISO(startDate),
+      end: parseISO(endDate),
+    });
+
+    if (clubFilter !== "all") {
+      // Single club: dates × categories
+      const clubName = venues.find(v => v.id === clubFilter)?.name || "Club";
+      const categorySet = new Set<string>();
+      const salesMap = new Map<string, Map<string, number>>();
+
+      salesData.forEach(s => {
+        const cat = (s.category as { category_name: string })?.category_name || "Unknown";
+        categorySet.add(cat);
+        const dateKey = s.report_date;
+        if (!salesMap.has(dateKey)) salesMap.set(dateKey, new Map());
+        const dayMap = salesMap.get(dateKey)!;
+        dayMap.set(cat, (dayMap.get(cat) || 0) + s.quantity_sold);
+      });
+
+      const categories = Array.from(categorySet).sort();
+
+      // Build rows
+      const rows: Cell[][] = [];
+
+      // Title row
+      rows.push([{ value: `Sales Report — ${clubName}`, fontWeight: "bold" }, ...categories.map(() => ({ value: null })), { value: null }]);
+      rows.push([{ value: `${format(parseISO(startDate), "dd MMM yyyy")} to ${format(parseISO(endDate), "dd MMM yyyy")}` }, ...categories.map(() => ({ value: null })), { value: null }]);
+      rows.push(categories.map(() => ({ value: null })).concat([{ value: null }, { value: null }]));
+
+      // Header row
+      rows.push([
+        headerCell("Date"),
+        ...categories.map(c => headerCell(c)),
+        headerCell("TOTAL"),
+      ]);
+
+      // Data rows
+      const columnTotals = new Map<string, number>();
+      categories.forEach(c => columnTotals.set(c, 0));
+      let grandTotal = 0;
+
+      dates.forEach(date => {
+        const dateKey = format(date, "yyyy-MM-dd");
+        const dayMap = salesMap.get(dateKey);
+        let dayTotal = 0;
+
+        const row: Cell[] = [{ value: format(date, "dd MMM (EEE)") }];
+        categories.forEach(cat => {
+          const qty = dayMap?.get(cat) || 0;
+          row.push({ value: qty, type: Number });
+          columnTotals.set(cat, (columnTotals.get(cat) || 0) + qty);
+          dayTotal += qty;
+        });
+        row.push({ value: dayTotal, type: Number, fontWeight: "bold" });
+        grandTotal += dayTotal;
+        rows.push(row);
+      });
+
+      // Total row
+      rows.push([
+        totalCell("TOTAL"),
+        ...categories.map(c => totalCell(columnTotals.get(c) || 0, true)),
+        totalCell(grandTotal, true),
+      ]);
+
+      const columns = [
+        { width: 18 },
+        ...categories.map(() => ({ width: 14 })),
+        { width: 10 },
+      ];
+
+      await writeXlsxFile(rows as any, { columns }).toFile(`Sales_${clubName}_${startDate}_to_${endDate}.xlsx`);
+    } else {
+      // All clubs: dates × clubs
+      const clubMap = new Map<string, string>(); // venue_id -> name
+      const salesMap = new Map<string, Map<string, number>>(); // date -> (venueName -> qty)
+
+      salesData.forEach(s => {
+        const venueName = (s.venue as { name: string })?.name || "Unknown";
+        clubMap.set(s.venue_id, venueName);
+        const dateKey = s.report_date;
+        if (!salesMap.has(dateKey)) salesMap.set(dateKey, new Map());
+        const dayMap = salesMap.get(dateKey)!;
+        dayMap.set(venueName, (dayMap.get(venueName) || 0) + s.quantity_sold);
+      });
+
+      const clubNames = Array.from(new Set(clubMap.values())).sort();
+
+      const rows: Cell[][] = [];
+      rows.push([{ value: "Sales Report — All Clubs", fontWeight: "bold" }, ...clubNames.map(() => ({ value: null })), { value: null }]);
+      rows.push([{ value: `${format(parseISO(startDate), "dd MMM yyyy")} to ${format(parseISO(endDate), "dd MMM yyyy")}` }, ...clubNames.map(() => ({ value: null })), { value: null }]);
+      rows.push(clubNames.map(() => ({ value: null })).concat([{ value: null }, { value: null }]));
+
+      rows.push([
+        headerCell("Date"),
+        ...clubNames.map(c => headerCell(c)),
+        headerCell("TOTAL"),
+      ]);
+
+      const columnTotals = new Map<string, number>();
+      clubNames.forEach(c => columnTotals.set(c, 0));
+      let grandTotal = 0;
+
+      dates.forEach(date => {
+        const dateKey = format(date, "yyyy-MM-dd");
+        const dayMap = salesMap.get(dateKey);
+        let dayTotal = 0;
+
+        const row: Cell[] = [{ value: format(date, "dd MMM (EEE)") }];
+        clubNames.forEach(club => {
+          const qty = dayMap?.get(club) || 0;
+          row.push({ value: qty, type: Number });
+          columnTotals.set(club, (columnTotals.get(club) || 0) + qty);
+          dayTotal += qty;
+        });
+        row.push({ value: dayTotal, type: Number, fontWeight: "bold" });
+        grandTotal += dayTotal;
+        rows.push(row);
+      });
+
+      rows.push([
+        totalCell("TOTAL"),
+        ...clubNames.map(c => totalCell(columnTotals.get(c) || 0, true)),
+        totalCell(grandTotal, true),
+      ]);
+
+      const columns = [
+        { width: 18 },
+        ...clubNames.map(() => ({ width: 14 })),
+        { width: 10 },
+      ];
+
+      await writeXlsxFile(rows as any, { columns }).toFile(`Sales_All_Clubs_${startDate}_to_${endDate}.xlsx`);
+    }
+  };
+
+  const generateClubComparison = async () => {
+    const { data: salesData } = await supabase
+      .from("sales_reports")
+      .select(`*, venue:venues(name)`)
+      .gte("report_date", startDate)
+      .lte("report_date", endDate)
+      .order("report_date", { ascending: true });
+
+    if (!salesData || salesData.length === 0) {
+      toast.info("No sales data found for the selected period");
+      return;
+    }
+
+    const dates = eachDayOfInterval({
+      start: parseISO(startDate),
+      end: parseISO(endDate),
+    });
+
+    // Build pivot: date -> club -> qty
+    const clubNamesSet = new Set<string>();
+    const salesMap = new Map<string, Map<string, number>>();
+
+    salesData.forEach(s => {
+      const venueName = (s.venue as { name: string })?.name || "Unknown";
+      clubNamesSet.add(venueName);
+      const dateKey = s.report_date;
+      if (!salesMap.has(dateKey)) salesMap.set(dateKey, new Map());
+      const dayMap = salesMap.get(dateKey)!;
+      dayMap.set(venueName, (dayMap.get(venueName) || 0) + s.quantity_sold);
+    });
+
+    // Sort clubs by total sales descending
+    const clubTotalsForSort = new Map<string, number>();
+    clubNamesSet.forEach(c => clubTotalsForSort.set(c, 0));
+    salesData.forEach(s => {
+      const name = (s.venue as { name: string })?.name || "Unknown";
+      clubTotalsForSort.set(name, (clubTotalsForSort.get(name) || 0) + s.quantity_sold);
+    });
+    const clubNames = Array.from(clubNamesSet).sort(
+      (a, b) => (clubTotalsForSort.get(b) || 0) - (clubTotalsForSort.get(a) || 0)
+    );
+
+    // === Sheet 1: Day-wise ===
+    const dayRows: Cell[][] = [];
+    dayRows.push([{ value: "Club Comparison — Day-wise", fontWeight: "bold" }, ...clubNames.map(() => ({ value: null })), { value: null }]);
+    dayRows.push([{ value: `${format(parseISO(startDate), "dd MMM yyyy")} to ${format(parseISO(endDate), "dd MMM yyyy")}` }, ...clubNames.map(() => ({ value: null })), { value: null }]);
+    dayRows.push(clubNames.map(() => ({ value: null })).concat([{ value: null }, { value: null }]));
+
+    dayRows.push([
+      headerCell("Date"),
+      ...clubNames.map(c => headerCell(c)),
+      headerCell("TOTAL"),
+    ]);
+
+    const columnTotals = new Map<string, number>();
+    clubNames.forEach(c => columnTotals.set(c, 0));
+    let grandTotal = 0;
+
+    dates.forEach(date => {
+      const dateKey = format(date, "yyyy-MM-dd");
+      const dayMap = salesMap.get(dateKey);
+      let dayTotal = 0;
+
+      const row: Cell[] = [{ value: format(date, "dd MMM (EEE)") }];
+      clubNames.forEach(club => {
+        const qty = dayMap?.get(club) || 0;
+        row.push({ value: qty, type: Number });
+        columnTotals.set(club, (columnTotals.get(club) || 0) + qty);
+        dayTotal += qty;
+      });
+      row.push({ value: dayTotal, type: Number, fontWeight: "bold" });
+      grandTotal += dayTotal;
+      dayRows.push(row);
+    });
+
+    dayRows.push([
+      totalCell("TOTAL"),
+      ...clubNames.map(c => totalCell(columnTotals.get(c) || 0, true)),
+      totalCell(grandTotal, true),
+    ]);
+
+    // === Sheet 2: Weekly summary ===
+    const weekMap = new Map<string, Map<string, number>>();
+    dates.forEach(date => {
+      const weekLabel = `Week ${Math.ceil(date.getDate() / 7)} (${format(date, "dd MMM")} wk)`;
+      const weekKey = `W${Math.ceil(date.getDate() / 7)}`;
+      const dateKey = format(date, "yyyy-MM-dd");
+      const dayMap = salesMap.get(dateKey);
+
+      if (!weekMap.has(weekKey)) weekMap.set(weekKey, new Map());
+      const wMap = weekMap.get(weekKey)!;
+      if (!wMap.has("__label")) wMap.set("__label", 0);
+
+      clubNames.forEach(club => {
+        const qty = dayMap?.get(club) || 0;
+        wMap.set(club, (wMap.get(club) || 0) + qty);
+      });
+    });
+
+    // Build week labels properly
+    const weekLabels: string[] = [];
+    const weekKeys = Array.from(weekMap.keys()).sort();
+    weekKeys.forEach((wk, i) => {
+      weekLabels.push(`Week ${i + 1}`);
+    });
+
+    const weekRows: Cell[][] = [];
+    weekRows.push([{ value: "Club Comparison — Weekly Summary", fontWeight: "bold" }, ...clubNames.map(() => ({ value: null })), { value: null }]);
+    weekRows.push([{ value: `${format(parseISO(startDate), "dd MMM yyyy")} to ${format(parseISO(endDate), "dd MMM yyyy")}` }, ...clubNames.map(() => ({ value: null })), { value: null }]);
+    weekRows.push(clubNames.map(() => ({ value: null })).concat([{ value: null }, { value: null }]));
+
+    weekRows.push([
+      headerCell("Week"),
+      ...clubNames.map(c => headerCell(c)),
+      headerCell("TOTAL"),
+    ]);
+
+    const weekColTotals = new Map<string, number>();
+    clubNames.forEach(c => weekColTotals.set(c, 0));
+    let weekGrandTotal = 0;
+
+    weekKeys.forEach((wk, i) => {
+      const wMap = weekMap.get(wk)!;
+      let weekTotal = 0;
+      const row: Cell[] = [{ value: weekLabels[i] }];
+      clubNames.forEach(club => {
+        const qty = wMap.get(club) || 0;
+        row.push({ value: qty, type: Number });
+        weekColTotals.set(club, (weekColTotals.get(club) || 0) + qty);
+        weekTotal += qty;
+      });
+      row.push({ value: weekTotal, type: Number, fontWeight: "bold" });
+      weekGrandTotal += weekTotal;
+      weekRows.push(row);
+    });
+
+    weekRows.push([
+      totalCell("TOTAL"),
+      ...clubNames.map(c => totalCell(weekColTotals.get(c) || 0, true)),
+      totalCell(weekGrandTotal, true),
+    ]);
+
+    const columns = [
+      { width: 18 },
+      ...clubNames.map(() => ({ width: 14 })),
+      { width: 10 },
+    ];
+
+    await writeXlsxFile([
+      { data: dayRows as any, sheet: "Day-wise", columns },
+      { data: weekRows as any, sheet: "Weekly Summary", columns },
+    ] as any).toFile(`Club_Comparison_${startDate}_to_${endDate}.xlsx`);
+  };
+
   const generateReport = async () => {
     setGenerating(true);
     try {
-      let data: Record<string, unknown>[] = [];
-      let filename = "";
-
       switch (selectedReport) {
         case "sales": {
-          let query = supabase
-            .from("sales_reports")
-            .select(`
-              *,
-              venue:venues(name),
-              category:venue_hookah_categories(category_name)
-            `)
-            .gte("report_date", startDate)
-            .lte("report_date", endDate)
-            .order("report_date", { ascending: false });
-
-          if (clubFilter !== "all") {
-            query = query.eq("venue_id", clubFilter);
-          }
-
-          const { data: salesData } = await query;
-          data = (salesData || []).map(s => ({
-            Date: s.report_date,
-            Club: (s.venue as { name: string })?.name || "Unknown",
-            Category: (s.category as { category_name: string })?.category_name || "Unknown",
-            "Qty Sold": s.quantity_sold,
-            "NC (Free)": s.nc_quantity || 0,
-            "Total": s.quantity_sold + (s.nc_quantity || 0),
-          }));
-          filename = `Sales_Report_${startDate}_to_${endDate}.xlsx`;
+          await generateSalesReport();
           break;
         }
 
         case "club_comparison": {
-          const { data: salesData } = await supabase
-            .from("sales_reports")
-            .select(`*, venue:venues(name)`)
-            .gte("report_date", startDate)
-            .lte("report_date", endDate);
-
-          const clubTotals: Record<string, number> = {};
-          salesData?.forEach(s => {
-            const venueName = (s.venue as { name: string })?.name || "Unknown";
-            clubTotals[venueName] = (clubTotals[venueName] || 0) + s.quantity_sold;
-          });
-
-          data = Object.entries(clubTotals).map(([club, total]) => ({
-            Club: club,
-            "Total Sales": total,
-          })).sort((a, b) => (b["Total Sales"] as number) - (a["Total Sales"] as number));
-          filename = `Club_Comparison_${startDate}_to_${endDate}.xlsx`;
+          await generateClubComparison();
           break;
         }
 
         case "attendance": {
           // SESSION-BASED ATTENDANCE REPORT
-          // First, fetch sessions within the date range
           let sessionQuery = supabase
             .from("club_sessions")
             .select("id, venue_id, session_date, started_at, closed_at, status")
@@ -161,7 +451,6 @@ export const ReportsSection = () => {
           const sessionIds = sessions.map(s => s.id);
           const venueIds = [...new Set(sessions.map(s => s.venue_id))];
 
-          // Fetch venues for names
           const { data: venueData } = await supabase
             .from("venues")
             .select("id, name")
@@ -170,39 +459,35 @@ export const ReportsSection = () => {
           const venueMap: Record<string, string> = {};
           venueData?.forEach(v => { venueMap[v.id] = v.name; });
 
-          // Fetch attendance blocks by session_id
           const { data: attendanceData } = await supabase
             .from("staff_attendance_blocks")
             .select("*")
             .in("session_id", sessionIds);
 
-          // Fetch profiles
           const userIds = [...new Set(attendanceData?.map(a => a.user_id) || [])];
           const { data: profiles } = await supabase
             .from("profiles")
             .select("id, full_name")
             .in("id", userIds.length > 0 ? userIds : ['00000000-0000-0000-0000-000000000000']);
-          
+
           const profileMap: Record<string, string> = {};
           profiles?.forEach(p => { profileMap[p.id] = p.full_name; });
 
-          // Fetch breaks for these sessions
           const { data: breaks } = await supabase
             .from("staff_breaks")
             .select("*")
             .in("session_id", sessionIds);
 
-          // Build session map
           const sessionMap: Record<string, { session_date: string; venue_id: string }> = {};
-          sessions.forEach(s => { 
-            sessionMap[s.id] = { session_date: s.session_date, venue_id: s.venue_id }; 
+          sessions.forEach(s => {
+            sessionMap[s.id] = { session_date: s.session_date, venue_id: s.venue_id };
           });
-          
-          data = (attendanceData || []).map(a => {
+
+          const data = (attendanceData || []).map(a => {
             const sessionInfo = sessionMap[a.session_id];
             const blockBreaks = breaks?.filter(b => b.attendance_block_id === a.id) || [];
             const totalBreakMinutes = blockBreaks.reduce((sum, b) => sum + (b.duration_minutes || 0), 0);
-            
+
             const checkIn = new Date(a.check_in_time);
             const checkOut = a.check_out_time ? new Date(a.check_out_time) : null;
             const totalMinutes = checkOut ? differenceInMinutes(checkOut, checkIn) - totalBreakMinutes : 0;
@@ -220,12 +505,17 @@ export const ReportsSection = () => {
             };
           });
 
-          // Sort by session date
-          data.sort((a, b) => 
+          data.sort((a, b) =>
             new Date(b["Session Date"] as string).getTime() - new Date(a["Session Date"] as string).getTime()
           );
 
-          filename = `Attendance_By_Session_${startDate}_to_${endDate}.xlsx`;
+          if (data.length === 0) {
+            toast.info("No attendance data found");
+            setGenerating(false);
+            return;
+          }
+
+          await exportToXlsx(data, `Attendance_${startDate}_to_${endDate}.xlsx`, "Attendance");
           break;
         }
 
@@ -239,7 +529,7 @@ export const ReportsSection = () => {
           }
 
           const { data: stockData } = await query;
-          data = (stockData || []).map(s => ({
+          const data = (stockData || []).map(s => ({
             Club: (s.venue as { name: string })?.name || "Unknown",
             Item: s.item_name,
             Category: s.category,
@@ -248,23 +538,16 @@ export const ReportsSection = () => {
             "Low Stock Threshold": s.low_stock_threshold,
             Status: s.quantity <= s.low_stock_threshold ? "Low Stock" : "OK",
           }));
-          filename = `Stock_Report_${format(new Date(), "yyyy-MM-dd")}.xlsx`;
+
+          if (data.length === 0) {
+            toast.info("No stock data found");
+            setGenerating(false);
+            return;
+          }
+
+          await exportToXlsx(data, `Stock_Report_${format(new Date(), "yyyy-MM-dd")}.xlsx`, "Stock");
           break;
         }
-      }
-
-      if (data.length === 0) {
-        toast.info("No data found for the selected filters");
-        return;
-      }
-
-      if (exportFormat === "pdf") {
-        const title = reports.find(r => r.id === selectedReport)?.title || "Report";
-        const pdfFilename = filename.replace(/\.xlsx$/, ".pdf");
-        const needsLandscape = data.length > 0 && Object.keys(data[0]).length > 5;
-        exportToPdf(data, pdfFilename, `${title} (${startDate} to ${endDate})`, needsLandscape ? "landscape" : "portrait");
-      } else {
-        await exportToXlsx(data, filename, "Report");
       }
 
       toast.success("Report downloaded successfully");
@@ -279,8 +562,8 @@ export const ReportsSection = () => {
   return (
     <div className="space-y-3">
       {reports.map((report) => (
-        <Dialog 
-          key={report.id} 
+        <Dialog
+          key={report.id}
           onOpenChange={(open) => {
             if (open) {
               setSelectedReport(report.id);
@@ -289,8 +572,8 @@ export const ReportsSection = () => {
           }}
         >
           <DialogTrigger asChild>
-            <Button 
-              variant="outline" 
+            <Button
+              variant="outline"
               className="w-full justify-start gap-3 h-auto py-4 px-4 min-h-[64px] rounded-xl border-border/60 hover:bg-muted/50 active:scale-[0.98] transition-all overflow-hidden"
             >
               <div className="p-2 rounded-lg bg-primary/10 shrink-0">
@@ -311,7 +594,7 @@ export const ReportsSection = () => {
                 {report.title}
               </DialogTitle>
             </DialogHeader>
-            
+
             <div className="space-y-4 py-2">
               <div className="space-y-2">
                 <Label className="text-sm font-medium">Date Range</Label>
@@ -332,8 +615,8 @@ export const ReportsSection = () => {
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <Label className="text-xs font-medium">Start Date</Label>
-                    <Input 
-                      type="date" 
+                    <Input
+                      type="date"
                       value={startDate}
                       onChange={(e) => setStartDate(e.target.value)}
                       className="h-12"
@@ -341,8 +624,8 @@ export const ReportsSection = () => {
                   </div>
                   <div className="space-y-1.5">
                     <Label className="text-xs font-medium">End Date</Label>
-                    <Input 
-                      type="date" 
+                    <Input
+                      type="date"
                       value={endDate}
                       onChange={(e) => setEndDate(e.target.value)}
                       className="h-12"
@@ -351,7 +634,7 @@ export const ReportsSection = () => {
                 </div>
               )}
 
-              {report.id !== "stock_variance" && (
+              {selectedReport !== "stock_variance" && selectedReport !== "club_comparison" && (
                 <div className="space-y-2">
                   <Label className="text-sm font-medium">Club Filter</Label>
                   <Select value={clubFilter} onValueChange={setClubFilter}>
@@ -370,37 +653,13 @@ export const ReportsSection = () => {
                 </div>
               )}
 
-              <div className="space-y-2">
-                <Label className="text-sm font-medium">Export Format</Label>
-                <div className="flex gap-2">
-                  <Button
-                    variant={exportFormat === "xlsx" ? "default" : "outline"}
-                    className="flex-1 h-10"
-                    onClick={() => setExportFormat("xlsx")}
-                    type="button"
-                  >
-                    <FileSpreadsheet className="h-4 w-4 mr-1.5" />
-                    Excel
-                  </Button>
-                  <Button
-                    variant={exportFormat === "pdf" ? "default" : "outline"}
-                    className="flex-1 h-10"
-                    onClick={() => setExportFormat("pdf")}
-                    type="button"
-                  >
-                    <FileText className="h-4 w-4 mr-1.5" />
-                    PDF
-                  </Button>
-                </div>
-              </div>
-
               <Button
                 onClick={generateReport}
                 disabled={generating}
                 className="w-full h-12 text-base font-medium mt-2"
               >
                 <Download className="h-5 w-5 mr-2" />
-                {generating ? "Generating..." : `Download ${exportFormat === "pdf" ? "PDF" : "Excel"}`}
+                {generating ? "Generating..." : "Download Excel"}
               </Button>
             </div>
           </DialogContent>
