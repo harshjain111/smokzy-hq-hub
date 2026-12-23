@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
+import { format } from "date-fns";
 
 interface Venue {
   id: string;
@@ -38,9 +39,14 @@ interface VenueReport {
   total_sold: number;
   mismatch: number;
   flavour_breakdown: FlavourBreakdown[];
+  opening_stock: number | null;
+  closing_stock: number | null;
+  received_today: number;
+  actual_consumption: number;
+  predicted_consumption: number;
 }
 
-const formatDate = (d: Date): string => d.toISOString().split("T")[0];
+const formatDate = (d: Date): string => format(d, "yyyy-MM-dd");
 
 const DailyClubReport = () => {
   const [selectedDate, setSelectedDate] = useState(() => new Date());
@@ -55,15 +61,24 @@ const DailyClubReport = () => {
   const dispatchedLabel = isWeightMode ? "Dispatched (g)" : "Dispatched";
   const usedLabel = isWeightMode ? "Flavour Used (g)" : "Packets Used";
 
+  const [gramsPerChillum, setGramsPerChillum] = useState(25);
+
   useEffect(() => {
-    supabase
-      .from("global_settings")
-      .select("value")
-      .eq("key", "dispatch_mode")
-      .maybeSingle()
-      .then(({ data }) => {
-        if (data?.value === "weight") setDispatchMode("weight");
-      });
+    Promise.all([
+      supabase
+        .from("global_settings")
+        .select("value")
+        .eq("key", "dispatch_mode")
+        .maybeSingle(),
+      supabase
+        .from("global_settings")
+        .select("value")
+        .eq("key", "grams_per_chillum")
+        .maybeSingle(),
+    ]).then(([modeRes, gramsRes]) => {
+      if (modeRes.data?.value === "weight") setDispatchMode("weight");
+      if (gramsRes.data?.value) setGramsPerChillum(Number(gramsRes.data.value) || 25);
+    });
   }, []);
 
   useEffect(() => {
@@ -73,18 +88,24 @@ const DailyClubReport = () => {
   const fetchReport = async () => {
     setLoading(true);
     try {
+      const prevDate = new Date(selectedDate);
+      prevDate.setDate(prevDate.getDate() - 1);
+      const prevDateStr = formatDate(prevDate);
+
       // Fetch all data in parallel
       const [
         { data: venues },
         { data: dispatches },
         { data: stockDaily },
+        { data: prevStockDaily },
         { data: salesData },
         { data: trackableCategories },
         { data: flavours },
       ] = await Promise.all([
-        supabase.from("venues").select("id, name").order("name"),
+        supabase.from("venues").select("id, name").eq("is_active", true).order("name"),
         supabase.from("packet_dispatches").select("*").eq("date", dateStr),
         supabase.from("venue_stock_daily").select("*").eq("date", dateStr),
+        supabase.from("venue_stock_daily").select("venue_id, closing_stock").eq("date", prevDateStr),
         supabase.from("sales_reports").select("*, venue_hookah_categories!inner(id, category_name, is_packet_trackable)").eq("report_date", dateStr),
         supabase.from("venue_hookah_categories").select("id, venue_id, category_name, is_packet_trackable").eq("is_packet_trackable", true),
         supabase.from("flavours").select("id, name").eq("is_active", true),
@@ -133,6 +154,16 @@ const DailyClubReport = () => {
         // Sort by flavour name
         flavourBreakdowns.sort((a, b) => a.flavour_name.localeCompare(b.flavour_name));
 
+        const prevStock = (prevStockDaily || []).find((s: any) => s.venue_id === venue.id);
+        const prevDayStock = prevStock?.closing_stock ?? null;
+        const todayStock = venueStock?.closing_stock ?? null;
+        const receivedToday = venueStock?.packets_received || 0;
+        const rawConsumption = (prevDayStock !== null && todayStock !== null)
+          ? (prevDayStock + receivedToday - todayStock)
+          : 0;
+        const actualConsumption = Math.max(0, rawConsumption);
+        const predictedConsumption = Math.round(totalSold * gramsPerChillum);
+
         return {
           venue_id: venue.id,
           venue_name: venue.name,
@@ -141,6 +172,11 @@ const DailyClubReport = () => {
           total_sold: totalSold,
           mismatch: packetsUsed - totalSold,
           flavour_breakdown: flavourBreakdowns,
+          opening_stock: prevDayStock,
+          closing_stock: todayStock,
+          received_today: receivedToday,
+          actual_consumption: actualConsumption,
+          predicted_consumption: predictedConsumption,
         };
       });
 
@@ -182,7 +218,10 @@ const DailyClubReport = () => {
     const totalSold = reports.reduce((s, r) => s + r.total_sold, 0);
     const totalMismatch = totalUsed - totalSold;
     const flaggedClubs = reports.filter((r) => r.mismatch !== 0).length;
-    return { totalDispatched, totalUsed, totalSold, totalMismatch, flaggedClubs };
+    const totalActualConsumption = reports.reduce((s, r) => s + r.actual_consumption, 0);
+    const totalPredictedConsumption = reports.reduce((s, r) => s + r.predicted_consumption, 0);
+    const consumptionVariance = totalActualConsumption - totalPredictedConsumption;
+    return { totalDispatched, totalUsed, totalSold, totalMismatch, flaggedClubs, totalActualConsumption, totalPredictedConsumption, consumptionVariance };
   }, [reports]);
 
   const getMismatchColor = (val: number) => {
@@ -256,8 +295,34 @@ const DailyClubReport = () => {
       },
     });
 
-    // Add flavour breakdowns for flagged clubs
+    // Consumption Analysis table
     let currentY = (doc as any).lastAutoTable?.finalY + 10 || 100;
+    if (currentY > 240) { doc.addPage(); currentY = 20; }
+    doc.setFontSize(12);
+    doc.text("Flavour Consumption Analysis", 14, currentY);
+    doc.setFontSize(9);
+    doc.text(`Predicted @ ${gramsPerChillum}g per hookah`, 14, currentY + 5);
+    currentY += 8;
+
+    const consumptionData = reports.map((r) => [
+      r.venue_name,
+      r.opening_stock !== null ? `${r.opening_stock}g` : "—",
+      r.closing_stock !== null ? `${r.closing_stock}g` : "—",
+      `${r.actual_consumption}g`,
+      r.total_sold.toString(),
+      `${r.predicted_consumption}g`,
+    ]);
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [["Club", "Prev Day Stock", "Today's Stock", "Actual Consumption", "Hookahs Sold", "Predicted"]],
+      body: consumptionData,
+      styles: { fontSize: 7 },
+      headStyles: { fillColor: [99, 65, 214] },
+    });
+
+    // Add flavour breakdowns for flagged clubs
+    currentY = (doc as any).lastAutoTable?.finalY + 10 || 100;
     const flaggedReports = reports.filter((r) => r.mismatch !== 0 && r.flavour_breakdown.length > 0);
 
     if (flaggedReports.length > 0) {
@@ -492,6 +557,74 @@ const DailyClubReport = () => {
             Zero = All clear
           </span>
         </div>
+
+        {/* Consumption Analysis */}
+        <Card>
+          <CardContent className="p-0">
+            <div className="p-3 border-b bg-muted/30">
+              <h3 className="font-semibold text-sm">Flavour Consumption Analysis</h3>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Previous day stock − today's stock = actual consumption vs predicted ({gramsPerChillum}g per hookah)
+              </p>
+            </div>
+
+            {loading ? (
+              <div className="flex items-center justify-center py-8 text-muted-foreground gap-2">
+                <Loader2 className="h-5 w-5 animate-spin" />
+                Loading...
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b bg-muted/50">
+                      <th className="p-3 text-left font-medium">Club</th>
+                      <th className="p-3 text-center font-medium">Prev Day Stock</th>
+                      <th className="p-3 text-center font-medium">Today's Stock</th>
+                      <th className="p-3 text-center font-medium">Actual Consumption</th>
+                      <th className="p-3 text-center font-medium">Hookahs Sold</th>
+                      <th className="p-3 text-center font-medium">Predicted</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {reports.map((r) => {
+                      const hasData = r.opening_stock !== null && r.closing_stock !== null;
+                      return (
+                        <tr key={r.venue_id} className="border-b hover:bg-muted/30">
+                          <td className="p-3 font-medium">{r.venue_name}</td>
+                          <td className="p-3 text-center text-muted-foreground">
+                            {r.opening_stock !== null ? `${r.opening_stock}g` : "—"}
+                          </td>
+                          <td className="p-3 text-center text-muted-foreground">
+                            {r.closing_stock !== null ? `${r.closing_stock}g` : "—"}
+                          </td>
+                          <td className={`p-3 text-center font-bold ${
+                            !hasData ? "text-muted-foreground" :
+                            r.actual_consumption < 0 ? "text-orange-500" : ""
+                          }`}>
+                            {hasData ? `${r.actual_consumption}g` : "—"}
+                          </td>
+                          <td className="p-3 text-center">{r.total_sold}</td>
+                          <td className="p-3 text-center text-muted-foreground">
+                            {r.predicted_consumption}g
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    <tr className="border-t-2 bg-muted/50 font-semibold">
+                      <td className="p-3">TOTAL</td>
+                      <td className="p-3 text-center">—</td>
+                      <td className="p-3 text-center">—</td>
+                      <td className="p-3 text-center">{summary.totalActualConsumption}g</td>
+                      <td className="p-3 text-center">{summary.totalSold}</td>
+                      <td className="p-3 text-center">{summary.totalPredictedConsumption}g</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </CardContent>
+        </Card>
       </div>
     </PageLayout>
   );

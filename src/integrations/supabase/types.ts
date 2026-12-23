@@ -913,6 +913,7 @@ export type Database = {
           created_at: string
           id: string
           kot_photo_url: string | null
+          nc_quantity: number
           quantity_sold: number
           report_date: string
           reported_by: string
@@ -923,6 +924,7 @@ export type Database = {
           created_at?: string
           id?: string
           kot_photo_url?: string | null
+          nc_quantity?: number
           quantity_sold: number
           report_date?: string
           reported_by: string
@@ -933,6 +935,7 @@ export type Database = {
           created_at?: string
           id?: string
           kot_photo_url?: string | null
+          nc_quantity?: number
           quantity_sold?: number
           report_date?: string
           reported_by?: string
@@ -1430,6 +1433,7 @@ export type Database = {
         Row: {
           created_at: string
           id: string
+          is_active: boolean
           location: string
           name: string
           updated_at: string
@@ -1437,6 +1441,7 @@ export type Database = {
         Insert: {
           created_at?: string
           id?: string
+          is_active?: boolean
           location: string
           name: string
           updated_at?: string
@@ -1444,6 +1449,7 @@ export type Database = {
         Update: {
           created_at?: string
           id?: string
+          is_active?: boolean
           location?: string
           name?: string
           updated_at?: string

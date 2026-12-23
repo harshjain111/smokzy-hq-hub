@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState, Component, ReactNode } from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { User } from "@supabase/supabase-js";
@@ -6,9 +6,47 @@ import { useUserRole } from "@/hooks/useUserRole";
 import AppShell from "./AppShell";
 import LoadingSpinner from "@/components/LoadingSpinner";
 import { Button } from "@/components/ui/button";
-import { LogOut } from "lucide-react";
+import { LogOut, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { useNavigate } from "react-router-dom";
+
+class AppErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  componentDidCatch(error: unknown) {
+    console.error("Dashboard crash:", error);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-background">
+          <div className="text-center max-w-md p-8 space-y-4">
+            <h2 className="text-2xl font-bold text-foreground">Something went wrong</h2>
+            <p className="text-muted-foreground">
+              The page ran into an error. Please try reloading.
+            </p>
+            <Button
+              onClick={() => {
+                this.setState({ hasError: false });
+                window.location.reload();
+              }}
+              className="gap-2"
+            >
+              <RefreshCw className="h-4 w-4" />
+              Reload Page
+            </Button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const EmployeeDashboard = lazy(() => import("@/components/dashboard/EmployeeDashboard"));
 const DashboardHome = lazy(() => import("@/pages/DashboardHome"));
@@ -47,16 +85,31 @@ const AuthenticatedApp = () => {
   const { userRole, loading } = useUserRole(user);
 
   useEffect(() => {
+    // "Remember Me" — if unchecked last session and this is a new browser session, sign out
+    try {
+      const rememberMe = localStorage.getItem("smokzy_remember_me");
+      const tabAlive = sessionStorage.getItem("smokzy_tab_alive");
+      if (rememberMe === "false" && !tabAlive) {
+        supabase.auth.signOut({ scope: "local" });
+      }
+      sessionStorage.setItem("smokzy_tab_alive", "1");
+    } catch {}
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      setUser(session?.user ?? null);
+      if (event === "INITIAL_SESSION") {
+        setInitializing(false);
+      }
+    });
+
     supabase.auth.getSession().then(({ data: { session } }) => {
       setUser(session?.user ?? null);
       setInitializing(false);
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_, session) => {
-      setUser(session?.user ?? null);
-    });
-
-    return () => subscription.unsubscribe();
+    return () => {
+      subscription.unsubscribe();
+    };
   }, []);
 
   if (initializing || loading) return <LoadingSpinner />;
@@ -65,7 +118,31 @@ const AuthenticatedApp = () => {
 
   // Employees get their own full-screen portal
   if (userRole?.role === "employee" && userRole.venueId) {
-    return <EmployeeDashboard user={user} venueId={userRole.venueId} />;
+    return (
+      <AppErrorBoundary>
+        <Suspense fallback={<LoadingSpinner />}>
+          <EmployeeDashboard user={user} venueId={userRole.venueId} />
+        </Suspense>
+      </AppErrorBoundary>
+    );
+  }
+
+  // Employee without venue — show a clear message instead of falling through to admin dashboard
+  if (userRole?.role === "employee" && !userRole.venueId) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-background">
+        <div className="text-center max-w-md p-8">
+          <h2 className="text-2xl font-bold mb-4">Venue Not Assigned</h2>
+          <p className="text-muted-foreground mb-6">Your account needs a venue assignment. Please contact your manager.</p>
+          <Button variant="outline" onClick={async () => {
+            try { await supabase.auth.signOut({ scope: 'local' }); } catch {}
+            navigate("/auth");
+          }}>
+            <LogOut className="mr-2 h-4 w-4" /> Sign Out
+          </Button>
+        </div>
+      </div>
+    );
   }
 
   // No role assigned
@@ -102,6 +179,7 @@ const AuthenticatedApp = () => {
 
   return (
     <AppShell user={user} role={userRole.role}>
+      <AppErrorBoundary>
       <Suspense fallback={<LoadingSpinner />}>
         <Routes>
           <Route path="/" element={<Navigate to="/dashboard" replace />} />
@@ -113,6 +191,7 @@ const AuthenticatedApp = () => {
           <Route path="/club/:clubId" element={<ClubDetail />} />
           <Route path="/venue/:venueId" element={<VenueDetail />} />
           <Route path="/venue/:venueId/reports" element={<VenueReports />} />
+          <Route path="/club/:venueId/reports" element={<VenueReports />} />
 
           <Route path="/manage-employees" element={guard([...ADMIN_ONLY], <ManageEmployees />)} />
 
@@ -136,6 +215,7 @@ const AuthenticatedApp = () => {
           <Route path="*" element={<NotFound />} />
         </Routes>
       </Suspense>
+      </AppErrorBoundary>
     </AppShell>
   );
 };

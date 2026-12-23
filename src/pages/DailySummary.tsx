@@ -15,8 +15,8 @@ import {
   AlertCircle, Shield, ListChecks,
 } from "lucide-react";
 import RecentActivityFeed from "@/components/dashboard/RecentActivityFeed";
+import { getBusinessDate } from "@/lib/businessDate";
 
-const formatDate = (d: Date) => d.toISOString().split("T")[0];
 const getGreeting = () => {
   const h = new Date().getHours();
   if (h < 12) return "Good morning";
@@ -51,7 +51,7 @@ interface PriorityItem extends AlertItem {}
 // ============================================================
 const DailySummary = () => {
   const navigate = useNavigate();
-  const today = formatDate(new Date());
+  const today = getBusinessDate();
   const [userName, setUserName] = useState("");
   const [loading, setLoading] = useState(true);
 
@@ -77,8 +77,13 @@ const DailySummary = () => {
 
   const fetchAll = async () => {
     setLoading(true);
-    await Promise.all([fetchUserName(), fetchDashboardData()]);
-    setLoading(false);
+    try {
+      await Promise.all([fetchUserName(), fetchDashboardData()]);
+    } catch (err) {
+      console.error("Dashboard load error:", err);
+    } finally {
+      setLoading(false);
+    }
   };
 
   const fetchUserName = async () => {
@@ -104,7 +109,7 @@ const DailySummary = () => {
       { data: dailyRosterData },
       { data: rosterTasks },
     ] = await Promise.all([
-      supabase.from("venues").select("id, name").order("name"),
+      supabase.from("venues").select("id, name").eq("is_active", true).order("name"),
       supabase.from("club_sessions").select("id, venue_id, status").eq("status", "open"),
       supabase.from("staff_attendance_blocks").select("user_id, venue_id, check_in_time").is("check_out_time", null),
       supabase.from("roster_assignments").select("staff_id, venue_id").eq("date", today).eq("status", "assigned"),
@@ -174,8 +179,8 @@ const DailySummary = () => {
         route: `/club/${vid}`, actionLabel: "Resolve",
       };
       alerts.push(a);
-      healthMap.get(vid)!.severity = "critical";
-      healthMap.get(vid)!.issues.push(a);
+      const h = healthMap.get(vid);
+      if (h) { h.severity = "critical"; h.issues.push(a); }
     });
 
     // Packet mismatches per venue

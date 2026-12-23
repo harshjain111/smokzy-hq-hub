@@ -43,7 +43,7 @@ const StaffPerformance = () => {
   // Date range: last 30 days
   const thirtyDaysAgo = new Date();
   thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-  const fromDate = thirtyDaysAgo.toISOString().split("T")[0];
+  const fromDate = `${thirtyDaysAgo.getFullYear()}-${String(thirtyDaysAgo.getMonth() + 1).padStart(2, "0")}-${String(thirtyDaysAgo.getDate()).padStart(2, "0")}`;
 
   useEffect(() => {
     fetchData();
@@ -61,7 +61,7 @@ const StaffPerformance = () => {
       { data: violationsData },
       { data: trainingData },
     ] = await Promise.all([
-      supabase.from("venues").select("id, name").order("name"),
+      supabase.from("venues").select("id, name").eq("is_active", true).order("name"),
       supabase.from("user_roles").select("user_id, venue_id").eq("role", "employee"),
       supabase.from("profiles").select("id, full_name"),
       supabase

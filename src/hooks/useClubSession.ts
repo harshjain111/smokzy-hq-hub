@@ -82,6 +82,7 @@ export const useClubSession = (userId: string, venueId: string) => {
   const [currentBreak, setCurrentBreak] = useState<StaffBreak | null>(null);
   const [staffStatus, setStaffStatus] = useState<StaffStatus>('checked_out');
   const [totalBreakMinutes, setTotalBreakMinutes] = useState(0);
+  const [isLongBreakActive, setIsLongBreakActive] = useState(false);
 
   // Get today's business date (or yesterday if before force_close_hour)
   const getSessionDate = useCallback(() => {
@@ -120,43 +121,43 @@ export const useClubSession = (userId: string, venueId: string) => {
   const forceCloseStaleSessionsClient = useCallback(async () => {
     if (!venueId) return;
 
-    const now = new Date();
-    const hour = now.getHours();
-    // Calculate today's business date
-    const businessDate = hour < settings.force_close_hour
-      ? format(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1), "yyyy-MM-dd")
-      : format(now, "yyyy-MM-dd");
+    try {
+      const now = new Date();
+      const hour = now.getHours();
+      const businessDate = hour < settings.force_close_hour
+        ? format(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1), "yyyy-MM-dd")
+        : format(now, "yyyy-MM-dd");
 
-    // Find all open sessions for this venue that are older than the current business date
-    const { data: staleSessions } = await supabase
-      .from("club_sessions")
-      .select("id, session_date")
-      .eq("venue_id", venueId)
-      .eq("status", "open")
-      .lt("session_date", businessDate);
+      const { data: staleSessions } = await supabase
+        .from("club_sessions")
+        .select("id, session_date")
+        .eq("venue_id", venueId)
+        .eq("status", "open")
+        .lt("session_date", businessDate);
 
-    if (staleSessions && staleSessions.length > 0) {
-      for (const stale of staleSessions) {
-        console.log(`Force-closing stale session ${stale.id} from ${stale.session_date}`);
-        await supabase
-          .from("club_sessions")
-          .update({
-            status: "force_closed",
-            closed_at: new Date().toISOString(),
-            force_close_reason: "Auto-closed: session exceeded daily boundary (client)",
-          })
-          .eq("id", stale.id);
+      if (staleSessions && staleSessions.length > 0) {
+        for (const stale of staleSessions) {
+          await supabase
+            .from("club_sessions")
+            .update({
+              status: "force_closed",
+              closed_at: new Date().toISOString(),
+              force_close_reason: "Auto-closed: session exceeded daily boundary (client)",
+            })
+            .eq("id", stale.id);
 
-        // Auto-checkout any staff still checked in on this session
-        await supabase
-          .from("staff_attendance_blocks")
-          .update({
-            check_out_time: new Date().toISOString(),
-            duty_completed: false,
-          })
-          .eq("session_id", stale.id)
-          .is("check_out_time", null);
+          await supabase
+            .from("staff_attendance_blocks")
+            .update({
+              check_out_time: new Date().toISOString(),
+              duty_completed: false,
+            })
+            .eq("session_id", stale.id)
+            .is("check_out_time", null);
+        }
       }
+    } catch (err) {
+      console.error("Error closing stale sessions:", err);
     }
   }, [venueId, settings.force_close_hour]);
 
@@ -322,16 +323,24 @@ export const useClubSession = (userId: string, venueId: string) => {
     await fetchBreakStatus();
   }, [currentBreak, fetchBreakStatus]);
 
-  // Check if break is unusually long
-  const isLongBreak = useCallback((): boolean => {
-    if (!currentBreak) return false;
-    
-    const breakStartTime = new Date(currentBreak.break_start_time);
-    const now = new Date();
-    const durationMinutes = differenceInMinutes(now, breakStartTime);
-    
-    return durationMinutes >= LONG_BREAK_WARNING_MINUTES;
+  // Re-evaluate long-break warning on a timer while on break
+  useEffect(() => {
+    if (!currentBreak) {
+      setIsLongBreakActive(false);
+      return;
+    }
+    const check = () => {
+      const mins = differenceInMinutes(new Date(), new Date(currentBreak.break_start_time));
+      setIsLongBreakActive(mins >= LONG_BREAK_WARNING_MINUTES);
+    };
+    check();
+    const interval = setInterval(check, 60000);
+    return () => clearInterval(interval);
   }, [currentBreak]);
+
+  const isLongBreak = useCallback((): boolean => {
+    return isLongBreakActive;
+  }, [isLongBreakActive]);
 
   // Create or join a session when staff checks in
   const getOrCreateSession = useCallback(async (): Promise<ClubSession> => {
@@ -346,32 +355,16 @@ export const useClubSession = (userId: string, venueId: string) => {
     // First, force-close any stale open sessions from previous business dates
     await forceCloseStaleSessionsClient();
 
-    // Check for existing OPEN session for this business date
-    const { data: existing } = await supabase
-      .from("club_sessions")
-      .select("*")
-      .eq("venue_id", venueId)
-      .eq("session_date", sessionDate)
-      .eq("status", "open")
-      .single();
-
-    if (existing) {
-      return existing as ClubSession;
-    }
-
-    // Create new session
-    const { data: newSession, error } = await supabase
-      .from("club_sessions")
-      .insert({
-        venue_id: venueId,
-        session_date: sessionDate,
-        status: "open",
-      })
-      .select()
-      .single();
+    // Atomic get-or-create via database RPC (prevents duplicate sessions from concurrent check-ins)
+    const { data, error } = await supabase
+      .rpc("get_or_create_open_session", {
+        p_venue_id: venueId,
+        p_session_date: sessionDate,
+      });
 
     if (error) throw error;
-    return newSession as ClubSession;
+    if (!data || data.length === 0) throw new Error("Failed to get or create session");
+    return data[0] as ClubSession;
   }, [venueId, settings.force_close_hour, forceCloseStaleSessionsClient]);
 
   // Check in to the current session
@@ -425,6 +418,40 @@ export const useClubSession = (userId: string, venueId: string) => {
     await fetchMyAttendance();
   }, [myAttendanceBlock, fetchMyAttendance]);
 
+  // Auto-close session if all tasks complete
+  const checkAndAutoClose = useCallback(async () => {
+    if (!session) return;
+
+    const { data: currentSession } = await supabase
+      .from("club_sessions")
+      .select("*")
+      .eq("id", session.id)
+      .single();
+
+    if (!currentSession) return;
+
+    const allComplete =
+      currentSession.stock_submitted &&
+      currentSession.sales_submitted &&
+      currentSession.photo_uploaded;
+
+    if (allComplete && currentSession.status === 'open') {
+      const { error } = await supabase
+        .from("club_sessions")
+        .update({
+          status: 'closed',
+          closed_at: new Date().toISOString(),
+        })
+        .eq("id", currentSession.id);
+
+      if (error) {
+        console.error("Failed to auto-close session:", error);
+      } else {
+        await fetchSession();
+      }
+    }
+  }, [session, fetchSession]);
+
   // Update session task status
   const updateSessionTask = useCallback(async (
     task: 'stock' | 'sales' | 'photo',
@@ -433,7 +460,7 @@ export const useClubSession = (userId: string, venueId: string) => {
     if (!session) return;
 
     const updateData: any = {};
-    
+
     if (task === 'stock') {
       updateData.stock_submitted = true;
       updateData.stock_submitted_by = submittedBy;
@@ -455,44 +482,8 @@ export const useClubSession = (userId: string, venueId: string) => {
 
     if (error) throw error;
 
-    // Check if all tasks are now complete and auto-close
     await checkAndAutoClose();
-  }, [session]);
-
-  // Auto-close session if all tasks complete
-  const checkAndAutoClose = useCallback(async () => {
-    if (!session) return;
-
-    // Refetch current session state
-    const { data: currentSession } = await supabase
-      .from("club_sessions")
-      .select("*")
-      .eq("id", session.id)
-      .single();
-
-    if (!currentSession) return;
-
-    const allComplete = 
-      currentSession.stock_submitted && 
-      currentSession.sales_submitted && 
-      currentSession.photo_uploaded;
-
-    if (allComplete && currentSession.status === 'open') {
-      const { error } = await supabase
-        .from("club_sessions")
-        .update({
-          status: 'closed',
-          closed_at: new Date().toISOString(),
-        })
-        .eq("id", session.id);
-
-      if (error) {
-        console.error("Failed to auto-close session:", error);
-      } else {
-        await fetchSession();
-      }
-    }
-  }, [session, fetchSession]);
+  }, [session, checkAndAutoClose]);
 
   // Check if user can checkout (morning shift logic + break check)
   const getCheckoutEligibility = useCallback((): { 

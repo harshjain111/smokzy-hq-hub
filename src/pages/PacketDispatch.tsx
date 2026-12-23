@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { getBusinessDate } from "@/lib/businessDate";
 import PageLayout from "@/components/PageLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -20,7 +21,8 @@ import {
   DialogDescription,
 } from "@/components/ui/dialog";
 import { toast } from "sonner";
-import { Plus, Loader2, Download, Camera, ImageIcon, Package } from "lucide-react";
+import { Plus, Loader2, Download, Camera, ImageIcon, Package, FileText } from "lucide-react";
+import { exportToPdf } from "@/lib/exportPdf";
 import { format } from "date-fns";
 import { compressImage } from "@/lib/imageCompression";
 
@@ -64,7 +66,12 @@ interface DispatchRecord {
   created_at: string;
 }
 
-const formatDate = (d: Date): string => d.toISOString().split("T")[0];
+const formatDate = (d: Date): string => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+};
 
 const PacketDispatch = () => {
   const [dispatchMode, setDispatchMode] = useState<DispatchMode>("packet");
@@ -102,7 +109,7 @@ const PacketDispatch = () => {
   const fetchBaseData = async () => {
     setLoading(true);
     const [{ data: v }, { data: f }, { data: setting }] = await Promise.all([
-      supabase.from("venues").select("id, name").order("name"),
+      supabase.from("venues").select("id, name").eq("is_active", true).order("name"),
       supabase.from("flavours").select("id, name, packet_weight_grams").eq("is_active", true).order("name"),
       supabase.from("global_settings").select("value").eq("key", "dispatch_mode").maybeSingle(),
     ]);
@@ -224,11 +231,12 @@ const PacketDispatch = () => {
       const { error } = await supabase.from("packet_dispatches").insert({
         venue_id: formVenueId,
         flavour_id: formFlavourId,
-        date: formatDate(new Date()),
+        date: getBusinessDate(),
         quantity_sent: Math.round(quantity),
         unit,
         received_by_name: formRecipient.trim() || null,
         dispatched_by: user.id,
+        photo_url: photoUrl,
       });
       if (error) throw error;
 
@@ -256,6 +264,19 @@ const PacketDispatch = () => {
     a.download = `dispatch-history-${startDate}-to-${endDate}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportPDF = () => {
+    const data = records.map((r) => ({
+      Date: r.date,
+      Club: r.venue_name,
+      Flavour: r.flavour_name,
+      Quantity: r.quantity_sent,
+      Unit: r.unit,
+      "Received By": r.received_by_name || "—",
+      "Dispatched By": r.dispatched_by_name,
+    }));
+    exportToPdf(data, `dispatch-history-${startDate}-to-${endDate}.pdf`, "Dispatch History", "landscape");
   };
 
   const pageTitle = dispatchMode === "weight" ? "Flavour Dispatch" : "Packet Dispatch";
@@ -422,7 +443,11 @@ const PacketDispatch = () => {
           </div>
           <Button variant="outline" size="sm" onClick={handleExportCSV} disabled={records.length === 0}>
             <Download className="mr-2 h-4 w-4" />
-            Export CSV
+            CSV
+          </Button>
+          <Button variant="outline" size="sm" onClick={handleExportPDF} disabled={records.length === 0}>
+            <FileText className="mr-2 h-4 w-4" />
+            PDF
           </Button>
         </div>
 
